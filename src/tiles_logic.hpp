@@ -12,6 +12,7 @@ namespace hymission::tiles {
 using Workspace = int64_t;
 using Id = uint64_t;
 constexpr size_t maxTiles = 3;
+constexpr size_t maxTileHistory = 64;
 struct Box {
     double x = 0, y = 0, width = 0, height = 0;
     bool contains(double px, double py) const;

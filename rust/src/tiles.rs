@@ -8,8 +8,10 @@ pub type Id = u64;
 pub type Result<T = ()> = std::result::Result<T, &'static str>;
 pub type Renumbering = [(Workspace, Workspace)];
 pub const MAX_TILES: usize = 3;
+const MAX_HISTORY: usize = 64;
 pub const DEFAULT_MINIMUM: f64 = 240.0;
 
+#[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Box {
     pub x: f64,
@@ -46,7 +48,7 @@ impl Tile {
         let workspace = self.workspace;
         self.history.retain(|&w| w != workspace);
         self.history.insert(0, workspace);
-        self.history.truncate(64);
+        self.history.truncate(MAX_HISTORY);
     }
 }
 
@@ -65,6 +67,295 @@ pub enum Activation {
     #[default]
     Focus,
     Swap,
+}
+
+// Internal stateless adapter. The compositor owns its State value and all native
+// side effects; Rust imports a checked copy and returns a committed snapshot.
+mod bridge {
+    use super::*;
+
+    // Mirror Operation in rust_tiles_model.hpp; accept the wire tag as an integer.
+    const INIT: u32 = 0;
+    const ADD: u32 = 1;
+    const RESIZE: u32 = 2;
+    const RESIZE_PAIR: u32 = 3;
+    const REMOVE: u32 = 4;
+    const FOCUS: u32 = 5;
+    const ACTIVATE: u32 = 6;
+    const GEOMETRY: u32 = 7;
+    const RESTORE: u32 = 8;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct TileSnapshot {
+        id: Id,
+        workspace: Workspace,
+        width: f64,
+        history_count: u32,
+        history: [Workspace; MAX_HISTORY],
+    }
+
+    #[repr(C)]
+    struct Snapshot {
+        output: Box,
+        minimum: f64,
+        focused: Id,
+        next_id: Id,
+        generation: u64,
+        tile_count: u32,
+        tiles: [TileSnapshot; MAX_TILES],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Request {
+        operation: u32,
+        flags: u32,
+        direction: i32,
+        workspace: Workspace,
+        index_or_generation: u64,
+        width_or_minimum: f64,
+        output: Box,
+    }
+
+    #[repr(C)]
+    struct Error {
+        bytes: [u8; 96],
+    }
+
+    impl Snapshot {
+        fn decode(&self) -> Result<State> {
+            let records = self
+                .tiles
+                .get(..self.tile_count as usize)
+                .ok_or("invalid tile snapshot count")?;
+            let mut tiles = Vec::with_capacity(records.len());
+            for record in records {
+                let history = record
+                    .history
+                    .get(..record.history_count as usize)
+                    .ok_or("invalid tile history count")?;
+                tiles.push(Tile {
+                    id: record.id,
+                    workspace: record.workspace,
+                    width: record.width,
+                    history: history.to_vec(),
+                });
+            }
+            Ok(State {
+                output: self.output,
+                minimum: self.minimum,
+                tiles,
+                focused: self.focused,
+                next_id: self.next_id,
+                generation: self.generation,
+            })
+        }
+
+        fn encode(state: &State) -> Self {
+            let mut tiles = [TileSnapshot {
+                id: 0,
+                workspace: 0,
+                width: 0.0,
+                history_count: 0,
+                history: [0; MAX_HISTORY],
+            }; MAX_TILES];
+            for (record, tile) in tiles.iter_mut().zip(&state.tiles) {
+                record.id = tile.id;
+                record.workspace = tile.workspace;
+                record.width = tile.width;
+                record.history_count = tile.history.len() as u32;
+                record.history[..tile.history.len()].copy_from_slice(&tile.history);
+            }
+            Self {
+                output: state.output,
+                minimum: state.minimum,
+                focused: state.focused,
+                next_id: state.next_id,
+                generation: state.generation,
+                tile_count: state.tiles.len() as u32,
+                tiles,
+            }
+        }
+    }
+
+    fn mutate(snapshot: &Snapshot, request: &Request, restore: Option<&Snapshot>) -> Result<Model> {
+        let r = request;
+        if r.operation == INIT {
+            return Model::new(r.output, r.workspace, r.width_or_minimum);
+        }
+        let state = snapshot.decode()?;
+        if !Model::valid(&state) {
+            return Err("invalid tile snapshot");
+        }
+        let mut model = Model { state };
+        match r.operation {
+            ADD if r.flags <= 3 => model.add(
+                r.workspace,
+                (r.flags & 1 != 0).then_some(r.width_or_minimum),
+                r.flags & 2 != 0,
+            ),
+            RESIZE => model.resize(r.width_or_minimum, r.direction),
+            RESIZE_PAIR => model.resize_pair(
+                usize::try_from(r.index_or_generation).map_err(|_| "invalid divider")?,
+                r.width_or_minimum,
+            ),
+            REMOVE => model.remove(),
+            FOCUS => model.focus(r.direction),
+            ACTIVATE if r.flags <= 1 => model.activate(
+                r.workspace,
+                if r.flags == 0 {
+                    Activation::Focus
+                } else {
+                    Activation::Swap
+                },
+            ),
+            GEOMETRY => model.geometry(r.output, r.width_or_minimum),
+            RESTORE => model.restore(
+                &restore.ok_or("missing tile restore snapshot")?.decode()?,
+                r.index_or_generation,
+            ),
+            _ => Err("invalid tile operation"),
+        }?;
+        Ok(model)
+    }
+
+    // SAFETY: Required pointers must reference initialized, properly aligned wire
+    // values; snapshot and error must be exclusive. Restore may be null.
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn hymission_rust_tiles_mutate(
+        snapshot: *mut Snapshot,
+        request: *const Request,
+        restore: *const Snapshot,
+        error: *mut Error,
+    ) -> u32 {
+        // SAFETY: C++ lends initialized, non-overlapping wire values for the call.
+        let (snapshot, request, restore, error) =
+            unsafe { (&mut *snapshot, &*request, restore.as_ref(), &mut *error) };
+        match mutate(snapshot, request, restore) {
+            Ok(model) => {
+                if request.operation == INIT || model.state().generation != snapshot.generation {
+                    *snapshot = Snapshot::encode(model.state());
+                }
+                0
+            }
+            Err(message) => {
+                let count = message.len().min(error.bytes.len());
+                error.bytes[..count].copy_from_slice(&message.as_bytes()[..count]);
+                count as u32
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn transaction_round_trip() {
+        fn call(wire: &mut Snapshot, request: Request, restore: Option<&Snapshot>) -> String {
+            let mut error = Error { bytes: [0; 96] };
+            let restore = restore.map_or(std::ptr::null(), |saved| saved as *const Snapshot);
+            let count = unsafe { hymission_rust_tiles_mutate(wire, &request, restore, &mut error) };
+            std::str::from_utf8(&error.bytes[..count as usize])
+                .unwrap()
+                .into()
+        }
+
+        let output = Box {
+            width: 1200.0,
+            height: 800.0,
+            ..Box::default()
+        };
+        let mut wire = Snapshot::encode(Model::new(output, 99, DEFAULT_MINIMUM).unwrap().state());
+        assert_eq!(
+            call(
+                &mut wire,
+                Request {
+                    operation: INIT,
+                    workspace: 1,
+                    output,
+                    width_or_minimum: DEFAULT_MINIMUM,
+                    ..Request::default()
+                },
+                None
+            ),
+            ""
+        );
+        assert_eq!(wire.generation, 1);
+        assert_eq!(
+            call(
+                &mut wire,
+                Request {
+                    operation: ADD,
+                    workspace: 2,
+                    ..Request::default()
+                },
+                None
+            ),
+            ""
+        );
+        assert_eq!(wire.generation, 2);
+        assert_eq!(
+            call(
+                &mut wire,
+                Request {
+                    operation: FOCUS,
+                    direction: 1,
+                    ..Request::default()
+                },
+                None
+            ),
+            ""
+        );
+        assert_eq!(wire.generation, 2);
+        assert_eq!(
+            call(
+                &mut wire,
+                Request {
+                    operation: ACTIVATE,
+                    workspace: 3,
+                    ..Request::default()
+                },
+                None
+            ),
+            ""
+        );
+        let before = wire.decode().unwrap();
+        assert_eq!(before.tiles[1].history, [2]);
+        let mut saved = Snapshot::encode(&before);
+        assert_eq!(
+            call(
+                &mut wire,
+                Request {
+                    operation: RESIZE_PAIR,
+                    width_or_minimum: 500.0,
+                    ..Request::default()
+                },
+                None
+            ),
+            ""
+        );
+        let changed = wire.decode().unwrap();
+        assert_eq!(changed.generation, before.generation + 1);
+        let restore = Request {
+            operation: RESTORE,
+            index_or_generation: changed.generation,
+            ..Request::default()
+        };
+        saved.tiles[1].history_count = (MAX_HISTORY + 1) as u32;
+        assert_eq!(
+            call(&mut wire, restore, Some(&saved)),
+            "invalid tile history count"
+        );
+        assert_eq!(wire.decode().unwrap(), changed);
+        saved.tiles[1].history_count = 1;
+        assert_eq!(call(&mut wire, restore, Some(&saved)), "");
+        assert_eq!(
+            wire.decode().unwrap(),
+            State {
+                generation: changed.generation + 1,
+                ..before
+            }
+        );
+    }
 }
 
 /// Validates each draft before publishing it, advancing the generation only on change.
@@ -112,6 +403,7 @@ impl Model {
             if t.id == 0
                 || t.id >= s.next_id
                 || t.workspace == 0
+                || t.history.len() > MAX_HISTORY
                 || !t.width.is_finite()
                 || t.width <= 0.0
                 || (s.tiles.len() > 1 && t.width + 1e-7 < s.minimum)
@@ -298,7 +590,7 @@ impl Model {
                 t.width = if i + 1 == n {
                     remaining
                 } else {
-                    minimum + available * (t.width / old_width)
+                    minimum + available * t.width / old_width
                 };
                 remaining -= t.width;
             }

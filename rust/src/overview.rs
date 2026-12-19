@@ -204,12 +204,11 @@ pub fn workspace_swipe_commits(
     average_visual_speed: f64,
     cancelled: bool,
 ) -> bool {
-    let distance = gesture_delta.abs();
     let visual_speed_threshold = force_speed * (transition_distance / gesture_distance);
     !(cancelled
-        || distance < 2.0
-        || (distance < gesture_distance * cancel_ratio.clamp(0.0, 1.0)
-            && (force_speed == 0.0 || average_visual_speed < visual_speed_threshold)))
+        || (gesture_delta.abs() < gesture_distance * cancel_ratio.clamp(0.0, 1.0)
+            && (force_speed == 0.0 || average_visual_speed < visual_speed_threshold))
+        || gesture_delta.abs() < 2.0)
 }
 
 /// WS-05; `src/overview_logic.cpp::resolveOverviewGestureCommit`.
@@ -293,6 +292,7 @@ pub fn recommand_gesture_commit_side(
 }
 
 /// A displayed preview rectangle in global coordinates (not native window geometry).
+#[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PreviewRect {
     pub x: f64,
@@ -317,7 +317,8 @@ pub fn hit_test(rects: &[PreviewRect], x: f64, y: f64) -> Option<usize> {
             continue;
         }
         let (cx, cy) = rect.center();
-        let distance = (cx - x).powi(2) + (cy - y).powi(2);
+        let (dx, dy) = (cx - x, cy - y);
+        let distance = dx * dx + dy * dy;
         if best.is_none() || distance < best_distance {
             best = Some(index);
             best_distance = distance;
@@ -360,8 +361,9 @@ pub fn choose_directional_neighbor(
         if primary <= 0.0 {
             continue;
         }
-        let score = primary.powi(2) + (secondary * 1.5).powi(2);
-        let distance = dx.powi(2) + dy.powi(2);
+        let weighted_secondary = secondary.abs() * 1.5;
+        let score = primary * primary + weighted_secondary * weighted_secondary;
+        let distance = dx * dx + dy * dy;
         // Iteration order already favors the lowest index on an exact tie.
         if best.is_none() || score < best_score || (score == best_score && distance < best_distance)
         {
@@ -384,9 +386,287 @@ pub fn choose_cyclic_index(count: usize, current_index: usize, step: i32) -> Opt
     (step != 0).then(|| ((current_index as i128 + step) % count) as usize)
 }
 
+// Private ABI paired with src/rust_overview_policy.hpp.
+mod bridge {
+    use super::*;
+
+    const NO_INDEX: usize = usize::MAX;
+    const SELECTED: u8 = 1;
+    const PREFERRED: u8 = 2;
+    const ORIGINAL: u8 = 3;
+
+    // Only candidate presence crosses the ABI; native focus handles stay in C++.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn hymission_rust_overview_confirmed_exit(
+        selected: bool,
+        preferred: bool,
+        original: bool,
+        activate_selection: bool,
+    ) -> u8 {
+        resolve_confirmed_exit_focus(
+            selected.then_some(SELECTED),
+            preferred.then_some(PREFERRED),
+            original.then_some(ORIGINAL),
+            activate_selection,
+        )
+        .unwrap_or_default()
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn hymission_rust_overview_gesture_exit(
+        original: bool,
+        preferred: bool,
+        restores_focus: bool,
+        original_mapped: bool,
+    ) -> u8 {
+        resolve_gesture_exit_focus(
+            original.then_some(ORIGINAL),
+            preferred.then_some(PREFERRED),
+            restores_focus,
+            original_mapped,
+        )
+        .unwrap_or_default()
+    }
+
+    // Nonempty ranges must be initialized, readable, and immutable for the call.
+    unsafe fn borrowed_slice<'a, T>(data: *const T, len: usize) -> Option<&'a [T]> {
+        if len == 0 {
+            return Some(&[]);
+        }
+        if data.is_null() || !data.is_aligned() || len > isize::MAX as usize / size_of::<T>() {
+            return None;
+        }
+        // SAFETY: the caller supplies live storage; the range shape is checked above.
+        Some(unsafe { std::slice::from_raw_parts(data, len) })
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn hymission_rust_overview_parse_toggle(
+        data: *const u8,
+        len: usize,
+    ) -> i32 {
+        // SAFETY: the C++ caller borrows its string view for this call alone.
+        let Some(args) = (unsafe { borrowed_slice(data, len) })
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .and_then(parse_toggle_arguments)
+        else {
+            return -1;
+        };
+        let scope = match args.scope {
+            Scope::Default => 0,
+            Scope::OnlyCurrentWorkspace => 1,
+            Scope::ForceAll => 2,
+        };
+        scope | if args.reverse { 4 } else { 0 }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn hymission_rust_overview_hit_test(
+        rects: *const PreviewRect,
+        len: usize,
+        x: f64,
+        y: f64,
+    ) -> usize {
+        // SAFETY: the caller borrows a contiguous array for this call alone.
+        unsafe { borrowed_slice(rects, len) }
+            .and_then(|rects| hit_test(rects, x, y))
+            .unwrap_or(NO_INDEX)
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn hymission_rust_overview_directional_neighbor(
+        rects: *const PreviewRect,
+        len: usize,
+        current: usize,
+        direction: i32,
+    ) -> usize {
+        let direction = match direction {
+            0 => Direction::Left,
+            1 => Direction::Right,
+            2 => Direction::Up,
+            3 => Direction::Down,
+            _ => return NO_INDEX,
+        };
+        // SAFETY: the caller borrows a contiguous array for this call alone.
+        unsafe { borrowed_slice(rects, len) }
+            .and_then(|rects| choose_directional_neighbor(rects, current, direction))
+            .unwrap_or(NO_INDEX)
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn hymission_rust_overview_gesture_commits(
+        opening: bool,
+        openness: f64,
+        speed: f64,
+        threshold: f64,
+        cancelled: bool,
+    ) -> bool {
+        overview_gesture_commits(opening, openness, speed, threshold, cancelled)
+    }
+
+    fn gesture_side(sign: i32) -> Option<GestureSide> {
+        match sign {
+            -1 => Some(GestureSide::Negative),
+            1 => Some(GestureSide::Positive),
+            _ => None,
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn hymission_rust_overview_recommand_can_transfer(
+        current: i32,
+        gesture: i32,
+    ) -> bool {
+        gesture_side(gesture).is_some_and(|gesture| {
+            recommand_visible_gesture_mode(gesture_side(current), gesture)
+                == VisibleGestureMode::TransferCapable
+        })
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn hymission_rust_overview_recommand_commit_side(
+        progress: f64,
+        opening: bool,
+        speed: f64,
+        threshold: f64,
+        cancelled: bool,
+    ) -> i32 {
+        match recommand_gesture_commit_side(progress, opening, speed, threshold, cancelled) {
+            Some(GestureSide::Negative) => -1,
+            Some(GestureSide::Positive) => 1,
+            None => 0,
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn hymission_rust_overview_workspace_swipe_commits(
+        gesture_delta: f64,
+        gesture_distance: f64,
+        cancel_ratio: f64,
+        force_speed: f64,
+        transition_distance: f64,
+        average_visual_speed: f64,
+        cancelled: bool,
+    ) -> bool {
+        workspace_swipe_commits(
+            gesture_delta,
+            gesture_distance,
+            cancel_ratio,
+            force_speed,
+            transition_distance,
+            average_visual_speed,
+            cancelled,
+        )
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn hymission_rust_overview_workspace_change(
+        visible: bool,
+        applying_commit: bool,
+        transition_active: bool,
+        closing: bool,
+        internal_change: bool,
+        allows_switch: bool,
+    ) -> i32 {
+        match workspace_change_action(WorkspaceChangeContext {
+            overview_visible: visible,
+            applying_transition_commit: applying_commit,
+            transition_active,
+            closing,
+            internal_focus_or_strip_change: internal_change,
+            allows_workspace_switch: allows_switch,
+        }) {
+            WorkspaceChangeAction::Ignore => 0,
+            WorkspaceChangeAction::Rebuild => 1,
+            WorkspaceChangeAction::Abort => 2,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bridge_workspace_swipe_finish_matches_native_revert_boundaries() {
+        use bridge::hymission_rust_overview_workspace_swipe_commits as commits;
+        let release = |delta, force_speed, speed, cancelled| {
+            commits(delta, 100.0, 0.5, force_speed, 200.0, speed, cancelled)
+        };
+        assert!(!release(100.0, 10.0, 100.0, true));
+        assert!(!release(1.999, 10.0, 100.0, false));
+        assert!(release(-2.0, 10.0, 20.0, false));
+        assert!(!release(49.999, 10.0, 19.999, false));
+        assert!(release(49.999, 10.0, 20.0, false));
+        assert!(release(-50.0, 10.0, 0.0, false));
+        assert!(!release(49.999, 0.0, 100.0, false));
+        // The native predicate uses `<`, not the inverse of `>=`.
+        assert!(release(2.0, 10.0, f64::NAN, false));
+        assert!(release(f64::NAN, 10.0, 0.0, false));
+    }
+
+    #[test]
+    fn bridge_toggle_encodes_scope_and_direction_and_rejects_bad_input() {
+        use bridge::hymission_rust_overview_parse_toggle as parse;
+        let parse_bytes = |bytes: &[u8]| unsafe { parse(bytes.as_ptr(), bytes.len()) };
+        assert_eq!(unsafe { parse(std::ptr::null(), 0) }, 0);
+        assert_eq!(unsafe { parse(std::ptr::null(), 1) }, -1);
+        assert_eq!(parse_bytes(b"\x0b reverse, onlycurrentworkspace\x0c"), 5);
+        assert_eq!(parse_bytes(b"forceall, reverse"), 6);
+        for invalid in [b"all".as_slice(), b"forceall, ", b"reverse\0", b"\xff"] {
+            assert_eq!(parse_bytes(invalid), -1);
+        }
+    }
+
+    #[test]
+    fn bridge_preview_indices_handle_empty_ranges_and_validate_direction() {
+        use bridge::{
+            hymission_rust_overview_directional_neighbor as neighbor,
+            hymission_rust_overview_hit_test as hit,
+        };
+        let left = PreviewRect {
+            x: 0.0,
+            y: 0.0,
+            width: 10.0,
+            height: 10.0,
+        };
+        let rects = [left, left, PreviewRect { x: 10.0, ..left }];
+        let data = rects.as_ptr();
+        let len = rects.len();
+        unsafe {
+            assert_eq!(hit(std::ptr::null(), 0, 0.0, 0.0), usize::MAX);
+            assert_eq!(hit(data, usize::MAX, 0.0, 0.0), usize::MAX);
+            assert_eq!(hit(data, len, 10.0, 5.0), 0); // Inclusive edge, stable tie.
+            assert_eq!(hit(data, len, f64::NAN, 5.0), usize::MAX);
+            assert_eq!(neighbor(data, len, 0, 1), 2);
+            assert_eq!(neighbor(data, len, 2, 0), 0);
+            assert_eq!(neighbor(data, len, 0, 4), usize::MAX);
+            assert_eq!(neighbor(data, len, len, 1), usize::MAX);
+        }
+    }
+
+    #[test]
+    fn bridge_workspace_and_gesture_boundaries_map_to_native_codes() {
+        use bridge::{
+            hymission_rust_overview_gesture_commits as commits,
+            hymission_rust_overview_recommand_can_transfer as transfer,
+            hymission_rust_overview_recommand_commit_side as side,
+            hymission_rust_overview_workspace_change as change,
+        };
+        assert_eq!(change(true, true, true, false, true, true), 0);
+        assert_eq!(change(true, false, false, false, true, false), 1);
+        assert_eq!(change(true, false, false, false, false, false), 2);
+        assert!(commits(true, 0.5, 0.0, 0.0, false));
+        assert!(!commits(false, 0.5, -30.0, 30.0, false));
+        assert!(!commits(false, 0.5, 30.0, 30.0, true));
+        assert!(transfer(-1, 1));
+        assert!(!transfer(0, 1));
+        assert!(!transfer(1, 0));
+        assert_eq!(side(0.0001, true, 30.0, 30.0, false), 0);
+        assert_eq!(side(-0.49, false, -30.0, 30.0, false), -1);
+        assert_eq!(side(0.5, true, 0.0, 30.0, false), 1);
+        assert_eq!(side(0.5, false, 30.0, 30.0, false), 0);
+    }
 
     #[test]
     fn ov01_ov02_ov06_scope_and_toggle_grammar() {

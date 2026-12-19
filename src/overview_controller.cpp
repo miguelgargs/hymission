@@ -99,6 +99,9 @@
 #include <hyprutils/math/Region.hpp>
 
 #include "overview_logic.hpp"
+#ifdef HYMISSION_RUST_CORE
+#include "rust_overview_policy.hpp"
+#endif
 #include "render_context.hpp"
 #include "decoration_gradient.hpp"
 #include "action_hooks.hpp"
@@ -7219,11 +7222,16 @@ void OverviewController::endOverviewWorkspaceSwipeGesture(bool cancelled) {
     const double cancelRatio = std::clamp(getConfigFloat(m_handle, "gestures:workspace_swipe_cancel_ratio", 0.5, 0, 1), 0.0, 1.0);
     const double gestureDistance = gestureSwipeDistance();
     const double speedThreshold = gestureForceSpeedThreshold();
+#ifdef HYMISSION_RUST_CORE
+    const bool revert = !rust_overview_policy::hymission_rust_overview_workspace_swipe_commits(
+        gestureDelta, gestureDistance, cancelRatio, speedThreshold, m_workspaceTransition.distance, m_workspaceTransition.avgSpeed, cancelled);
+#else
     const double visualSpeedThreshold = speedThreshold * (m_workspaceTransition.distance / gestureDistance);
     const bool revert =
         cancelled || ((std::abs(gestureDelta) < gestureDistance * cancelRatio &&
                        (speedThreshold == 0.0 || m_workspaceTransition.avgSpeed < visualSpeedThreshold)) ||
                       std::abs(gestureDelta) < 2.0);
+#endif
 
     m_workspaceTransition.mode = revert ? WorkspaceTransitionMode::TimedRevert : WorkspaceTransitionMode::TimedCommit;
     m_workspaceTransition.animationFromDelta = m_workspaceTransition.delta;
@@ -10684,15 +10692,39 @@ bool OverviewController::updateNativeRelayoutAnimation() {
 }
 
 PHLWINDOW OverviewController::resolveGestureCloseFocus() const {
-    return resolveGestureExitFocus(m_state.focusBeforeOpen, preferredOverviewExitFocus(), gestureCloseRestoresFocus(),
-                                   m_state.focusBeforeOpen && m_state.focusBeforeOpen->mapped());
+    const auto& original = m_state.focusBeforeOpen;
+    const auto preferred = preferredOverviewExitFocus();
+    const bool restoresFocus = gestureCloseRestoresFocus();
+    const bool originalMapped = original && original->mapped();
+#ifdef HYMISSION_RUST_CORE
+    switch (rust_overview_policy::hymission_rust_overview_gesture_exit(bool(original), bool(preferred), restoresFocus, originalMapped)) {
+        case 2: return preferred;
+        case 3: return original;
+        default: return {};
+    }
+#else
+    return resolveGestureExitFocus(original, preferred, restoresFocus, originalMapped);
+#endif
 }
 
 PHLWINDOW OverviewController::resolveExitFocus(CloseMode mode) const {
     if (mode == CloseMode::Abort)
         return {};
 
-    return resolveConfirmedExitFocus(selectedWindow(), preferredOverviewExitFocus(), m_state.focusBeforeOpen, mode == CloseMode::ActivateSelection);
+    const auto selected = selectedWindow();
+    const auto preferred = preferredOverviewExitFocus();
+    const auto& original = m_state.focusBeforeOpen;
+    const bool activateSelection = mode == CloseMode::ActivateSelection;
+#ifdef HYMISSION_RUST_CORE
+    switch (rust_overview_policy::hymission_rust_overview_confirmed_exit(bool(selected), bool(preferred), bool(original), activateSelection)) {
+        case 1: return selected;
+        case 2: return preferred;
+        case 3: return original;
+        default: return {};
+    }
+#else
+    return resolveConfirmedExitFocus(selected, preferred, original, activateSelection);
+#endif
 }
 
 bool OverviewController::exitFocusChangedWorkspace(const PHLWINDOW& window) const {

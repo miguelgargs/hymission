@@ -5,6 +5,9 @@
 #include "stage_controller.hpp"
 #include "numeric_config.hpp"
 #include "stage_logic.hpp"
+#ifdef HYMISSION_RUST_CORE
+#include "rust_stage_policy.hpp"
+#endif
 #include "stage_edge_effect.hpp"
 #include "tiles_controller.hpp"
 #include "hook_attempt.hpp"
@@ -93,6 +96,54 @@ namespace hymission {
 
 namespace {
 using Clock = std::chrono::steady_clock;
+
+// Only the decisions cross the ABI; native layout and render effects stay here.
+namespace controller_policy {
+#ifdef HYMISSION_RUST_CORE
+using namespace stage::rust_policy;
+
+double visibilityGestureProgress(double start, double displacement, double distance) {
+    return hymission_rust_stage_visibility_gesture_progress(start, displacement, distance);
+}
+
+stage::OverviewRenderOwner overviewRenderOwner(stage::OverviewPhase phase, bool prepared) {
+    const std::uint8_t code = phase == stage::OverviewPhase::Inactive ? 0 : phase == stage::OverviewPhase::Releasing ? 2 : 1;
+    switch (hymission_rust_stage_overview_render_owner(code, prepared)) {
+        case 0: return stage::OverviewRenderOwner::Stage;
+        case 2: return stage::OverviewRenderOwner::PreparedStage;
+        default: return stage::OverviewRenderOwner::Overview;
+    }
+}
+
+Rect reservedWorkArea(Rect area, double reservation, double progress, bool right) {
+    return unpack(hymission_rust_stage_reserved_work_area(pack(area), reservation, progress, right));
+}
+
+double pushedColumnScale(double width, double reservation, double progress) {
+    return hymission_rust_stage_pushed_column_scale(width, reservation, progress);
+}
+
+double pushedColumnFraction(double native, double scale) {
+    return hymission_rust_stage_pushed_column_fraction(native, scale);
+}
+
+double nativeColumnFraction(double written, double scale) {
+    return hymission_rust_stage_native_column_fraction(written, scale);
+}
+
+stage::ColumnFraction foreignColumnNative(const stage::ColumnFraction& state, double current) {
+    return unpack(hymission_rust_stage_foreign_column_native(pack(state), current));
+}
+#else
+using stage::visibilityGestureProgress;
+using stage::overviewRenderOwner;
+using stage::reservedWorkArea;
+using stage::pushedColumnScale;
+using stage::pushedColumnFraction;
+using stage::nativeColumnFraction;
+using stage::foreignColumnNative;
+#endif
+}
 
 stage::PreviewLayer previewLayer(const PHLWINDOW& window) {
     return stage::previewLayer(window->m_workspace && Fullscreen::controller()->hasFullscreen(window->m_workspace),
@@ -996,7 +1047,7 @@ bool StageController::Impl::renderBlocked(const PHLMONITOR& monitor) const {
     if (sidebarProgress && sidebarProgress(monitor))
         return false;
     const bool prepared = std::ranges::any_of(overviewExitScreens, [&](const auto& screen) { return screen.monitor == monitor; });
-    return stage::overviewRenderOwner(overviewPhaseFor(monitor), prepared) == stage::OverviewRenderOwner::Overview;
+    return controller_policy::overviewRenderOwner(overviewPhaseFor(monitor), prepared) == stage::OverviewRenderOwner::Overview;
 }
 
 bool StageController::Impl::ownsTransition(const PHLWORKSPACE& workspace, bool allowCovered) const {
@@ -1731,10 +1782,10 @@ void StageController::Impl::afterRecheck(Layout::CSpace* space) {
     const double nativeWidth = space->m_workArea.w;
     for (auto* box : {&space->m_workArea, &space->m_floatingWorkArea}) {
         const auto area = clustered(*screen) ? stage::scaleDesktopRect(rect(*box), rect(baseArea(monitor)), desktopReservation(*screen), visibility)
-                                             : stage::reservedWorkArea(rect(*box), desktopReservation(*screen), visibility, screen->right);
+                                             : controller_policy::reservedWorkArea(rect(*box), desktopReservation(*screen), visibility, screen->right);
         *box = hymission::box(area);
     }
-    fitColumns(workspace, push ? stage::pushedColumnScale(nativeWidth, desktopReservation(*screen), visibility) : 1);
+    fitColumns(workspace, push ? controller_policy::pushedColumnScale(nativeWidth, desktopReservation(*screen), visibility) : 1);
     if (!syncing && !sameBox(screen->base, screenBase(monitor,screen->tile)))
         request();
 }
@@ -3407,7 +3458,7 @@ void StageController::Impl::fitColumns(const PHLWORKSPACE& workspace, double sca
             if (entry.workspace != workspace)
                 continue;
             const auto column = entry.column.lock();
-            entry.fraction = stage::foreignColumnNative(entry.fraction, column->getColumnWidth());
+            entry.fraction = controller_policy::foreignColumnNative(entry.fraction, column->getColumnWidth());
             column->setColumnWidth(static_cast<float>(entry.fraction.native));
             entry.fraction.written = column->getColumnWidth();
             entry.fraction.scale = 1;
@@ -3419,11 +3470,11 @@ void StageController::Impl::fitColumns(const PHLWORKSPACE& workspace, double sca
         const double current = column->getColumnWidth();
         auto known = std::ranges::find_if(fittedColumns, [&](const auto& entry) { return entry.column.lock() == column; });
         if (known == fittedColumns.end()) {
-            fittedColumns.push_back({column, workspace, {starting ? current : stage::nativeColumnFraction(current, scale), current, scale, std::nullopt}});
+            fittedColumns.push_back({column, workspace, {starting ? current : controller_policy::nativeColumnFraction(current, scale), current, scale, std::nullopt}});
             known = std::prev(fittedColumns.end());
         } else
-            known->fraction = stage::foreignColumnNative(known->fraction, current);
-        column->setColumnWidth(static_cast<float>(stage::pushedColumnFraction(known->fraction.native, scale)));
+            known->fraction = controller_policy::foreignColumnNative(known->fraction, current);
+        column->setColumnWidth(static_cast<float>(controller_policy::pushedColumnFraction(known->fraction.native, scale)));
         known->fraction.written = column->getColumnWidth();
         known->fraction.scale = scale;
     }
@@ -3433,7 +3484,7 @@ void StageController::Impl::fitColumns(const PHLWORKSPACE& workspace, double sca
 void StageController::Impl::restoreFittedColumns() {
     for (const auto& entry : std::exchange(fittedColumns, {})) {
         if (const auto column = entry.column.lock()) {
-            const auto fraction = stage::foreignColumnNative(entry.fraction, column->getColumnWidth());
+            const auto fraction = controller_policy::foreignColumnNative(entry.fraction, column->getColumnWidth());
             // Closing at fill leaves width 1. Hyprland's private restore width
             // still holds our pre-fill scaled fraction; unmaximize after Stage
             // closes restores that scaled value. We cannot correct that here.
@@ -4472,7 +4523,7 @@ std::string StageController::Impl::stateJson() const {
         };
         const auto cards = serializeCards(screen);
         const auto prepared = std::ranges::find_if(overviewExitScreens, [&](const auto& candidate) { return candidate.monitor == monitor; });
-        const auto owner = stage::overviewRenderOwner(overviewPhaseFor(monitor), prepared != overviewExitScreens.end());
+        const auto owner = controller_policy::overviewRenderOwner(overviewPhaseFor(monitor), prepared != overviewExitScreens.end());
         nlohmann::json preparedCards = nlohmann::json::array();
         if (prepared != overviewExitScreens.end())
             for (const auto& card : prepared->cards)
@@ -4630,7 +4681,7 @@ void StageController::updateVisibilityGesture(double delta) {
     }
     self->visibilityDelta += delta;
     const double distance = std::max(1.0, numberSetting("gestures:workspace_swipe_distance", 300));
-    self->applyVisibility(stage::visibilityGestureProgress(self->visibilityFrom, self->visibilityDelta, distance));
+    self->applyVisibility(controller_policy::visibilityGestureProgress(self->visibilityFrom, self->visibilityDelta, distance));
 }
 
 void StageController::endVisibilityGesture(bool cancelled) {

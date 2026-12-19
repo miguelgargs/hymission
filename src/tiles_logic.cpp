@@ -1,6 +1,7 @@
 #include "tiles_logic.hpp"
 #ifdef HYMISSION_RUST_CORE
 #include "rust_core.hpp"
+#include "rust_tiles_model.hpp"
 #endif
 #include <algorithm>
 #include <charconv>
@@ -12,16 +13,78 @@
 namespace hymission::tiles {
 namespace {
 bool finiteBox(Box b) { return std::isfinite(b.x) && std::isfinite(b.y) && std::isfinite(b.width) && std::isfinite(b.height) && b.width > 0 && b.height > 0; }
+#ifdef HYMISSION_RUST_CORE
+static_assert(maxTiles == rust_model::tileCapacity);
+static_assert(maxTileHistory == rust_model::historyCapacity);
+
+rust_model::Geometry wireBox(Box box) { return {box.x, box.y, box.width, box.height}; }
+
+bool encode(const State& state, rust_model::Snapshot& wire) {
+    if (state.tiles.size() > rust_model::tileCapacity) return false;
+    wire.output = wireBox(state.output);
+    wire.minimum = state.minimum;
+    wire.focused = state.focused;
+    wire.nextId = state.nextId;
+    wire.generation = state.generation;
+    wire.tileCount = static_cast<std::uint32_t>(state.tiles.size());
+    for (size_t i = 0; i < state.tiles.size(); ++i) {
+        const auto& tile = state.tiles[i];
+        if (tile.history.size() > rust_model::historyCapacity) return false;
+        auto& record = wire.tiles[i];
+        record.id = tile.id;
+        record.workspace = tile.workspace;
+        record.width = tile.width;
+        record.historyCount = static_cast<std::uint32_t>(tile.history.size());
+        std::ranges::copy(tile.history, record.history);
+    }
+    return true;
+}
+
+Result mutate(State& state, const rust_model::Request& request, const State* restore = nullptr) {
+    rust_model::Snapshot wire{};
+    rust_model::Snapshot saved{};
+    if (request.operation != rust_model::Init && !encode(state, wire))
+        return std::unexpected("invalid tile snapshot");
+    if (restore && !encode(*restore, saved)) {
+        // Cannot send an oversized draft. Preserve restore's stale-error precedence.
+        if (request.indexOrGeneration != state.generation || restore->nextId != state.nextId)
+            return std::unexpected("stale tile transaction");
+        return std::unexpected("invalid tile transaction");
+    }
+    rust_model::Error error{};
+    const auto count = rust_model::hymission_rust_tiles_mutate(&wire, &request, restore ? &saved : nullptr, &error);
+    if (count) return std::unexpected(std::string(error.bytes, count));
+    if (request.operation != rust_model::Init && wire.generation == state.generation) return {};
+
+    const auto& b = wire.output;
+    State next{{b.x, b.y, b.width, b.height}, wire.minimum, {}, wire.focused, wire.nextId, wire.generation};
+    next.tiles.reserve(wire.tileCount);
+    for (size_t i = 0; i < wire.tileCount; ++i) {
+        const auto& record = wire.tiles[i];
+        next.tiles.push_back({record.id, record.workspace, record.width,
+                              {record.history, record.history + record.historyCount}});
+    }
+    state = std::move(next);
+    return {};
+}
+#else
 void remember(Tile& t, Workspace w) {
     std::erase(t.history, w);
     t.history.insert(t.history.begin(), w);
-    if (t.history.size() > 64) t.history.resize(64);
+    if (t.history.size() > maxTileHistory) t.history.resize(maxTileHistory);
 }
+#endif
 }
 bool Box::contains(double px, double py) const { return px >= x && px < x + width && py >= y && py < y + height; }
 Model::Model(Box output, Workspace initial, double minimum) {
+#ifdef HYMISSION_RUST_CORE
+    const auto result = mutate(m_state, {.operation = rust_model::Init, .workspace = initial,
+                                         .widthOrMinimum = minimum, .output = wireBox(output)});
+    if (!result) throw std::invalid_argument(result.error());
+#else
     m_state = {output, minimum, {{1, initial, output.width, {}}}, 1, 2, 1};
     if (!valid(m_state)) throw std::invalid_argument("invalid tile geometry or workspace");
+#endif
 }
 bool Model::valid(const State& s) {
     if (!finiteBox(s.output) || !std::isfinite(s.minimum) || s.minimum <= 0 || s.tiles.empty() || s.tiles.size() > maxTiles) return false;
@@ -37,6 +100,7 @@ bool Model::valid(const State& s) {
     }
     return focus && std::abs(sum - s.output.width) <= std::max(1e-7, s.output.width * 1e-10);
 }
+#ifndef HYMISSION_RUST_CORE
 Result Model::publish(State s) {
     if (!valid(s)) return std::unexpected("invalid tile transaction");
     if (s == m_state) return {};
@@ -45,6 +109,7 @@ Result Model::publish(State s) {
     m_state = std::move(s);
     return {};
 }
+#endif
 std::optional<size_t> Model::index(Id id) const {
     for (size_t i = 0; i < m_state.tiles.size(); ++i) if (m_state.tiles[i].id == id) return i;
     return {};
@@ -53,6 +118,34 @@ std::optional<size_t> Model::presented(Workspace w) const {
     for (size_t i = 0; i < m_state.tiles.size(); ++i) if (m_state.tiles[i].workspace == w) return i;
     return {};
 }
+#ifdef HYMISSION_RUST_CORE
+Result Model::add(Workspace w, std::optional<double> width, bool before) {
+    return mutate(m_state, {.operation = rust_model::Add, .flags = (width ? 1u : 0u) | (before ? 2u : 0u),
+                            .workspace = w, .widthOrMinimum = width.value_or(0)});
+}
+Result Model::resize(double width, int neighbor) {
+    return mutate(m_state, {.operation = rust_model::Resize, .direction = neighbor, .widthOrMinimum = width});
+}
+Result Model::remove() {
+    return mutate(m_state, {.operation = rust_model::Remove});
+}
+Result Model::resizePair(size_t left, double width) {
+    return mutate(m_state, {.operation = rust_model::ResizePair, .indexOrGeneration = left, .widthOrMinimum = width});
+}
+Result Model::focus(int step) {
+    return mutate(m_state, {.operation = rust_model::Focus, .direction = step});
+}
+Result Model::activate(Workspace w, Activation policy) {
+    return mutate(m_state, {.operation = rust_model::Activate, .flags = policy == Activation::Focus ? 0u : 1u,
+                            .workspace = w});
+}
+Result Model::geometry(Box output, double minimum) {
+    return mutate(m_state, {.operation = rust_model::SetGeometry, .widthOrMinimum = minimum, .output = wireBox(output)});
+}
+Result Model::restore(const State& snapshot, uint64_t expectedGeneration) {
+    return mutate(m_state, {.operation = rust_model::Restore, .indexOrGeneration = expectedGeneration}, &snapshot);
+}
+#else
 Result Model::add(Workspace w, std::optional<double> width, bool before) {
     if (m_state.tiles.size() >= maxTiles) return std::unexpected("at most three tiles per monitor");
     if (!w || presented(w)) return std::unexpected("new tile requires an unpresented workspace");
@@ -153,6 +246,7 @@ Result Model::restore(const State& snapshot, uint64_t expectedGeneration) {
     s.generation = m_state.generation;
     return publish(std::move(s));
 }
+#endif
 Box Model::box(size_t i) const {
     if (i >= m_state.tiles.size()) return {};
     auto b = m_state.output;

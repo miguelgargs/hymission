@@ -1,6 +1,7 @@
 #include "stage_logic.hpp"
 #ifdef HYMISSION_RUST_CORE
 #include "rust_core.hpp"
+#include "rust_stage_policy.hpp"
 #endif
 #include <limits>
 
@@ -26,6 +27,11 @@ Settings normalize(Settings s) {
 }
 
 Geometry layout(double width, double height, std::size_t count, Settings settings, std::optional<double> frozenCardWidth, double outputWidth) {
+#ifdef HYMISSION_RUST_CORE
+    using namespace rust_policy;
+    return unpack(hymission_rust_stage_layout(width, height, count, pack(settings),
+        frozenCardWidth.has_value(), frozenCardWidth.value_or(0), outputWidth));
+#else
     Geometry result;
     result.desktopWidth = std::max(0.0, sane(width, 0));
     result.height = std::max(0.0, sane(height, 0));
@@ -65,9 +71,18 @@ Geometry layout(double width, double height, std::size_t count, Settings setting
     result.count = count;
     result.maxScroll = std::max(0.0, static_cast<double>(count) * result.cardHeight + static_cast<double>(count - 1) * s.cardGap + s.paddingTop + s.paddingBottom - height);
     return result;
+#endif
 }
 
 Geometry tileLayout(double outputWidth, double outputHeight, double tileWidth, std::size_t tileCount, std::size_t cardCount, std::size_t referenceCount, Settings settings) {
+#ifdef HYMISSION_RUST_CORE
+    // Keep legacy behavior for nonfinite tile inputs, outside the Rust layout domain.
+    if (std::isfinite(outputWidth) && std::isfinite(outputHeight) && std::isfinite(tileWidth)) {
+        using namespace rust_policy;
+        return unpack(hymission_rust_stage_tile_layout(outputWidth, outputHeight, tileWidth,
+            tileCount, cardCount, referenceCount, pack(settings)));
+    }
+#endif
     if (outputWidth<=0 || outputHeight<=0 || tileWidth<=0 || !tileCount) return {};
     auto s=normalize(settings);
     s.padding=std::min(s.padding,outputWidth/(20*tileCount));
@@ -186,6 +201,10 @@ double staggeredProgress(double progress, std::size_t rank, std::size_t count, b
 }
 
 Rect transitionBox(const Rect& from, const Rect& to, double p) {
+#ifdef HYMISSION_RUST_CORE
+    using namespace rust_policy;
+    return unpack(hymission_rust_stage_transition_box(pack(from), pack(to), p));
+#else
     p = std::clamp(sane(p, 1), 0.0, 1.0);
     const double scale = transitionProgress(p, 1);
     // Growing windows move all four corners along straight segments. Use the
@@ -197,8 +216,13 @@ Rect transitionBox(const Rect& from, const Rect& to, double p) {
     const double centerX = from.x + from.width / 2 + (to.x + to.width / 2 - from.x - from.width / 2) * position;
     const double centerY = from.y + from.height / 2 + (to.y + to.height / 2 - from.y - from.height / 2) * position;
     return {centerX - width / 2, centerY - height / 2, width, height};
+#endif
 }
 Rect transitionBoxWithin(const Rect& from, const Rect& to, double progress, const Rect& bounds) {
+#ifdef HYMISSION_RUST_CORE
+    using namespace rust_policy;
+    return unpack(hymission_rust_stage_transition_box_within(pack(from), pack(to), progress, pack(bounds)));
+#else
     if (bounds.width <= 0 || bounds.height <= 0)
         return {bounds.x, bounds.y, 0, 0};
     const auto fitWithin = [&](Rect box) {
@@ -220,6 +244,7 @@ Rect transitionBoxWithin(const Rect& from, const Rect& to, double progress, cons
                 start.width + (end.width - start.width) * p, start.height + (end.height - start.height) * p};
     }
     return fitWithin(transitionBox(from, to, progress));
+#endif
 }
 
 Rect dragTargetBox(const Rect& native, const Rect& region, double pointerX, double pointerY, double scale, bool onDesktop) {
@@ -246,18 +271,37 @@ std::pair<double, double> mapPreviewCenter(const Rect& card, const Rect& desktop
             desktop.y + (y - card.y - (card.height - desktop.height * scale) / 2) / scale};
 }
 Rect sidebarArea(const Rect& base, const Geometry& geometry, bool right) {
+#ifdef HYMISSION_RUST_CORE
+    using namespace rust_policy;
+    return unpack(hymission_rust_stage_sidebar_area(pack(base), geometry.bandWidth, right));
+#else
     return {right ? base.x + base.width - geometry.bandWidth : base.x, base.y, geometry.bandWidth, base.height};
+#endif
 }
 
 Rect desktopArea(const Rect& base, const Geometry& geometry, bool right) {
+#ifdef HYMISSION_RUST_CORE
+    using namespace rust_policy;
+    return unpack(hymission_rust_stage_desktop_area(pack(base), geometry.reservation, geometry.desktopWidth, right));
+#else
     return {right ? base.x : base.x + geometry.reservation, base.y, geometry.desktopWidth, base.height};
+#endif
 }
 Rect nativeTileClip(const Rect& tile,const Rect& desktop) {
+#ifdef HYMISSION_RUST_CORE
+    using namespace rust_policy;
+    return unpack(hymission_rust_stage_native_tile_clip(pack(tile), pack(desktop)));
+#else
     const double left=std::max(tile.x,desktop.x);
     const double right=std::min(tile.x+tile.width,desktop.x+desktop.width);
     return {left,tile.y,std::max(0.0,right-left),tile.height};
+#endif
 }
 EdgeViewport edgeViewport(const Rect& box, double left, double right, double top, double bottom) {
+#ifdef HYMISSION_RUST_CORE
+    using namespace rust_policy;
+    return unpack(hymission_rust_stage_edge_viewport(pack(box), left, right, top, bottom));
+#else
     const double width = std::max(0.0, sane(box.width, 0));
     left = std::clamp(sane(left, 0), 0.0, width);
     right = std::clamp(sane(right, 0), 0.0, width);
@@ -275,6 +319,7 @@ EdgeViewport edgeViewport(const Rect& box, double left, double right, double top
         bottom *= scale;
     }
     return {box, left, right, top, bottom};
+#endif
 }
 
 EdgeViewport desktopShadowViewport(const EdgeViewport& viewport, const Rect& output) {
@@ -343,8 +388,12 @@ double edgeOpacity(const EdgeViewport& viewport, double x, double y) {
 }
 
 double overviewTransitionProgress(double start, double current, bool opening) {
+#ifdef HYMISSION_RUST_CORE
+    return rust_policy::hymission_rust_stage_overview_transition_progress(start, current, opening);
+#else
     const double distance = opening ? 1 - start : start;
     return distance > 1e-9 ? std::clamp((opening ? current - start : start - current) / distance, 0.0, 1.0) : 1.0;
+#endif
 }
 
 static EdgeFrame pinOuterEdge(EdgeFrame frame, const EdgeViewport& anchor) {
@@ -428,6 +477,10 @@ EdgeFrame overviewRevealFrame(const OverviewEndpoint& endpoint, const Rect& curr
 
 ScrollingFlightFrame scrollingFlightFrame(const Rect& from, const Rect& to, const EdgeViewport& fromViewport,
     const EdgeViewport& toViewport, double progress) {
+#ifdef HYMISSION_RUST_CORE
+    using namespace rust_policy;
+    return unpack(hymission_rust_stage_scrolling_flight(pack(from), pack(to), pack(fromViewport), pack(toViewport), progress));
+#else
     const double t = transitionProgress(progress, 1);
     const auto lerp = [t](double a, double b) { return a + (b - a) * t; };
     const auto& a = fromViewport.box;
@@ -444,9 +497,14 @@ ScrollingFlightFrame scrollingFlightFrame(const Rect& from, const Rect& to, cons
              view.y + lerp((from.y - a.y) / a.height, (to.y - b.y) / b.height) * view.height,
              lerp(from.width / a.width, to.width / b.width) * view.width,
              lerp(from.height / a.height, to.height / b.height) * view.height}, viewport};
+#endif
 }
 ScrollingFlightFrame edgeTransferFrame(const Rect& from, const Rect& to, const EdgeViewport& fromViewport,
     const EdgeViewport& toViewport, double progress) {
+#ifdef HYMISSION_RUST_CORE
+    using namespace rust_policy;
+    return unpack(hymission_rust_stage_edge_transfer(pack(from), pack(to), pack(fromViewport), pack(toViewport), progress));
+#else
     const double p = std::clamp(sane(progress, 1), 0.0, 1.0);
     const auto& a = fromViewport.box;
     const auto& b = toViewport.box;
@@ -471,6 +529,7 @@ ScrollingFlightFrame edgeTransferFrame(const Rect& from, const Rect& to, const E
         hidden.y = top ? view.y - endpoint.height : view.y + view.height;
     }
     return {entering ? transitionBox(hidden, endpoint, (p - 0.5) * 2) : transitionBox(endpoint, hidden, p * 2), viewport};
+#endif
 }
 std::size_t reorderTarget(const std::vector<double>& centres, double y, std::optional<std::size_t> current, double hysteresis) {
     if (centres.empty())

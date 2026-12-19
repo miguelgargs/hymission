@@ -2,6 +2,7 @@
 #include "numeric_config.hpp"
 #ifdef HYMISSION_RUST_CORE
 #include "rust_core.hpp"
+#include "rust_overview_policy.hpp"
 #endif
 #include <sstream>
 
@@ -78,11 +79,27 @@ bool contains(const Rect& rect, double x, double y) {
     return x >= rect.x && y >= rect.y && x <= rect.x + rect.width && y <= rect.y + rect.height;
 }
 
+#ifdef HYMISSION_RUST_CORE
+std::vector<rust_overview_policy::PreviewRect> rustPreviewRects(const std::vector<Rect>& rects) {
+    std::vector<rust_overview_policy::PreviewRect> result;
+    result.reserve(rects.size());
+    for (const auto& rect : rects)
+        result.push_back({rect.x, rect.y, rect.width, rect.height});
+    return result;
+}
+
+std::optional<std::size_t> rustPreviewIndex(std::size_t index, std::size_t count) {
+    if (index >= count)
+        return std::nullopt;
+    return index;
+}
+#else
 double centerDistanceSquared(const Rect& rect, double x, double y) {
     const double dx = rect.centerX() - x;
     const double dy = rect.centerY() - y;
     return dx * dx + dy * dy;
 }
+#endif
 
 std::string_view trimAsciiWhitespace(std::string_view value) {
     while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front())))
@@ -253,6 +270,10 @@ std::vector<SpatialPickSlot> spatialPickSlots() {
 } // namespace
 
 std::optional<std::size_t> hitTest(const std::vector<Rect>& rects, double x, double y) {
+#ifdef HYMISSION_RUST_CORE
+    const auto input = rustPreviewRects(rects);
+    return rustPreviewIndex(rust_overview_policy::hymission_rust_overview_hit_test(input.data(), input.size(), x, y), input.size());
+#else
     std::optional<std::size_t> bestIndex;
     double                     bestDistance = std::numeric_limits<double>::infinity();
 
@@ -268,12 +289,25 @@ std::optional<std::size_t> hitTest(const std::vector<Rect>& rects, double x, dou
     }
 
     return bestIndex;
+#endif
 }
 
 std::optional<std::size_t> chooseDirectionalNeighbor(const std::vector<Rect>& rects, std::size_t currentIndex, Direction direction) {
     if (currentIndex >= rects.size())
         return std::nullopt;
 
+#ifdef HYMISSION_RUST_CORE
+    std::int32_t wireDirection;
+    switch (direction) {
+        case Direction::Left:  wireDirection = 0; break;
+        case Direction::Right: wireDirection = 1; break;
+        case Direction::Up:    wireDirection = 2; break;
+        case Direction::Down:  wireDirection = 3; break;
+        default: return std::nullopt;
+    }
+    const auto input = rustPreviewRects(rects);
+    return rustPreviewIndex(rust_overview_policy::hymission_rust_overview_directional_neighbor(input.data(), input.size(), currentIndex, wireDirection), input.size());
+#else
     const Rect& current = rects[currentIndex];
     std::optional<std::size_t> bestIndex;
     double                     bestScore = std::numeric_limits<double>::infinity();
@@ -312,7 +346,8 @@ std::optional<std::size_t> chooseDirectionalNeighbor(const std::vector<Rect>& re
         if (primary <= 0.0)
             continue;
 
-        const double score = primary * primary + std::pow(secondary * 1.5, 2.0);
+        const double weightedSecondary = secondary * 1.5;
+        const double score = primary * primary + weightedSecondary * weightedSecondary;
         const double distance = dx * dx + dy * dy;
 
         if (!bestIndex || score < bestScore || (score == bestScore && distance < bestDistance) || (score == bestScore && distance == bestDistance && index < *bestIndex)) {
@@ -323,6 +358,7 @@ std::optional<std::size_t> chooseDirectionalNeighbor(const std::vector<Rect>& re
     }
 
     return bestIndex;
+#endif
 }
 
 std::optional<std::size_t> chooseCyclicIndex(std::size_t count, std::size_t currentIndex, int step) {
@@ -724,6 +760,23 @@ std::optional<std::size_t> resolveSpatialPickChord(const SpatialPickMap& map, st
 }
 
 std::optional<ToggleArguments> parseToggleArguments(std::string_view value) {
+#ifdef HYMISSION_RUST_CORE
+    // Preserve native locale-dependent whitespace handling for non-ASCII input.
+    if (std::ranges::all_of(value, [](unsigned char ch) { return ch <= 0x7f; })) {
+        const auto code = rust_overview_policy::hymission_rust_overview_parse_toggle(value.data(), value.size());
+        if (code < 0 || code > 6)
+            return std::nullopt;
+        ToggleArguments result;
+        result.direction = (code & 4) != 0 ? ToggleDirection::Reverse : ToggleDirection::Forward;
+        switch (code & 3) {
+            case 0: break;
+            case 1: result.scope = "onlycurrentworkspace"; break;
+            case 2: result.scope = "forceall"; break;
+            default: return std::nullopt;
+        }
+        return result;
+    }
+#endif
     ToggleArguments result;
     value = trimAsciiWhitespace(value);
     if (value.empty())
@@ -879,13 +932,21 @@ bool shouldApplyOverviewWindowTransform(bool managedByOverview, bool closePendin
 }
 
 RecommandVisibleGestureMode resolveRecommandVisibleGestureMode(int currentScopeSign, int gestureDirectionSign) {
-    if (currentScopeSign != 0 && gestureDirectionSign == -currentScopeSign)
+#ifdef HYMISSION_RUST_CORE
+    if (currentScopeSign >= -1 && currentScopeSign <= 1 && gestureDirectionSign >= -1 && gestureDirectionSign <= 1)
+        return rust_overview_policy::hymission_rust_overview_recommand_can_transfer(currentScopeSign, gestureDirectionSign)
+            ? RecommandVisibleGestureMode::TransferCapable : RecommandVisibleGestureMode::CloseOnly;
+#endif
+    if (currentScopeSign != 0 && gestureDirectionSign == -static_cast<std::int64_t>(currentScopeSign))
         return RecommandVisibleGestureMode::TransferCapable;
 
     return RecommandVisibleGestureMode::CloseOnly;
 }
 
 bool resolveOverviewGestureCommit(bool opening, double openness, double lastAlignedSpeed, double speedThreshold, bool cancelled) {
+#ifdef HYMISSION_RUST_CORE
+    return rust_overview_policy::hymission_rust_overview_gesture_commits(opening, openness, lastAlignedSpeed, speedThreshold, cancelled);
+#else
     if (cancelled)
         return false;
 
@@ -895,9 +956,14 @@ bool resolveOverviewGestureCommit(bool opening, double openness, double lastAlig
         return false;
 
     return speedForward || (opening ? openness >= 0.5 : openness <= 0.5);
+#endif
 }
 
 int resolveRecommandGestureCommitDirection(double signedProgress, bool opening, double lastAlignedSpeed, double speedThreshold, bool cancelled) {
+#ifdef HYMISSION_RUST_CORE
+    const auto side = rust_overview_policy::hymission_rust_overview_recommand_commit_side(signedProgress, opening, lastAlignedSpeed, speedThreshold, cancelled);
+    return side == -1 || side == 1 ? side : 0;
+#else
     if (cancelled)
         return 0;
 
@@ -911,11 +977,20 @@ int resolveRecommandGestureCommitDirection(double signedProgress, bool opening, 
         return 0;
 
     return (speedTowardCurrentSide || std::abs(signedProgress) >= 0.5) ? sign : 0;
+#endif
 }
 
 OverviewWorkspaceChangeAction resolveOverviewWorkspaceChangeAction(bool overviewVisible, bool applyingWorkspaceTransitionCommit, bool workspaceTransitionActive,
                                                                    bool closing, bool liveFocusTriggeredWorkspaceChange,
                                                                    bool allowsWorkspaceSwitchInOverview) {
+#ifdef HYMISSION_RUST_CORE
+    switch (rust_overview_policy::hymission_rust_overview_workspace_change(overviewVisible, applyingWorkspaceTransitionCommit, workspaceTransitionActive,
+                                                                          closing, liveFocusTriggeredWorkspaceChange, allowsWorkspaceSwitchInOverview)) {
+        case 0: return OverviewWorkspaceChangeAction::Ignore;
+        case 1: return OverviewWorkspaceChangeAction::Rebuild;
+        case 2: return OverviewWorkspaceChangeAction::Abort;
+    }
+#endif
     if (!overviewVisible || applyingWorkspaceTransitionCommit || closing)
         return OverviewWorkspaceChangeAction::Ignore;
 

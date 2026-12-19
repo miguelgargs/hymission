@@ -3,6 +3,7 @@
 //! side effects are left to callers; the functions here model their geometry
 //! and decisions, not the complete Stage lifecycle in SPECS.md.
 
+#[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
     pub x: f64,
@@ -92,6 +93,7 @@ pub fn normalize(mut settings: Settings) -> Settings {
     settings
 }
 
+#[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Geometry {
     pub card_width: f64,
@@ -218,7 +220,7 @@ pub fn layout(
         g.card_gap = s.card_gap.max(leftover / gaps);
     }
     g.max_scroll =
-        (count as f64 * g.card_height + gaps * g.card_gap + s.padding_top + s.padding_bottom
+        (count as f64 * g.card_height + gaps * s.card_gap + s.padding_top + s.padding_bottom
             - height)
             .max(0.0);
     g
@@ -243,11 +245,12 @@ pub fn tile_layout(
     }
     let n = tile_count as f64;
     let mut s = normalize(settings);
-    s.padding = s.padding.min(output_width / (20.0 * n));
-    s.padding_right = s.padding_right.min(output_width / (20.0 * n));
+    let padding_limit = output_width / tile_count.wrapping_mul(20) as f64;
+    s.padding = s.padding.min(padding_limit);
+    s.padding_right = s.padding_right.min(padding_limit);
     let padding = n * (s.padding + s.padding_right);
     let limit = output_width * 0.5 - padding - s.desktop_gap;
-    if limit < 8.0 * n {
+    if limit < tile_count.wrapping_mul(8) as f64 {
         return Geometry::default();
     }
     let maximum = (if s.max_width > 0.0 {
@@ -257,9 +260,10 @@ pub fn tile_layout(
     })
     .min(limit);
     let minimum = s.min_width.max(8.0 * n).min(maximum);
-    let count = reference_count.max(1) as f64;
-    let available =
-        (output_height - s.padding_top - s.padding_bottom - (count - 1.0) * s.card_gap).max(0.0);
+    let reference = reference_count.max(1);
+    let count = reference as f64;
+    let gaps = (reference - 1) as f64;
+    let available = (output_height - s.padding_top - s.padding_bottom - gaps * s.card_gap).max(0.0);
     let fit =
         available * (output_width - padding - s.desktop_gap) / (count * output_height + available);
     let total_width = fit.clamp(minimum, maximum);
@@ -289,10 +293,9 @@ pub fn tile_layout(
     g.count = card_count;
     g.card_gap = s.card_gap;
     if s.even_spacing && count > 1.0 {
-        g.card_gap = s.card_gap.max(
-            (output_height - s.padding_top - s.padding_bottom - count * g.card_height)
-                / (count - 1.0),
-        );
+        g.card_gap = s
+            .card_gap
+            .max((output_height - s.padding_top - s.padding_bottom - count * g.card_height) / gaps);
     }
     g.max_scroll = if card_count == 0 {
         0.0
@@ -341,9 +344,10 @@ pub fn reserved_work_area(mut area: Rect, reservation: f64, progress: f64, right
 }
 
 fn reserved_amount(width: f64, reservation: f64, progress: f64) -> f64 {
-    (reservation * progress.clamp(0.0, 1.0))
-        .max(0.0)
-        .min((width - 1.0).max(0.0))
+    let amount = reservation * progress.clamp(0.0, 1.0);
+    // std::max(0, value) keeps its first operand for NaN and signed zero.
+    let amount = if amount > 0.0 { amount } else { 0.0 };
+    amount.min((width - 1.0).max(0.0))
 }
 
 pub fn sidebar_area(base: Rect, geometry: Geometry, right: bool) -> Rect {
@@ -366,13 +370,18 @@ pub fn desktop_area(base: Rect, geometry: Geometry, right: bool) -> Rect {
 
 /// C++ `nativeTileClip`: keep output-height decorations while clipping the seam.
 pub fn native_tile_clip(tile: Rect, desktop: Rect) -> Rect {
-    let left = tile.x.max(desktop.x);
-    Rect::new(
-        left,
-        tile.y,
-        (tile.right().min(desktop.right()) - left).max(0.0),
-        tile.height,
-    )
+    // Match std::max/min's first-operand behavior for NaN and signed zero.
+    let left = if tile.x < desktop.x {
+        desktop.x
+    } else {
+        tile.x
+    };
+    let right = if desktop.right() < tile.right() {
+        desktop.right()
+    } else {
+        tile.right()
+    };
+    Rect::new(left, tile.y, (right - left).max(0.0), tile.height)
 }
 
 pub fn desktop_input_position(output: Rect, mapped: Rect, x: f64, y: f64) -> (f64, f64) {
@@ -415,7 +424,9 @@ pub fn pushed_column_scale(area_width: f64, reservation: f64, progress: f64) -> 
 }
 
 pub fn pushed_column_fraction(native: f64, scale: f64) -> f64 {
-    (native / scale).min(1.0)
+    let fraction = native / scale;
+    // std::min(1, fraction) returns 1 for an unordered fraction.
+    if fraction < 1.0 { fraction } else { 1.0 }
 }
 
 const FRACTION_EPSILON: f64 = 1e-6;
@@ -549,18 +560,62 @@ pub fn transition_box(from: Rect, to: Rect, progress: f64) -> Rect {
     } else {
         p * p * (3.0 - 2.0 * p)
     };
-    let (ax, ay) = from.center();
-    let (bx, by) = to.center();
     let width = mix(from.width, to.width, scale);
     let height = mix(from.height, to.height, scale);
-    Rect::new(
-        mix(ax, bx, position) - width / 2.0,
-        mix(ay, by, position) - height / 2.0,
-        width,
-        height,
-    )
+    let x =
+        from.x + from.width / 2.0 + (to.x + to.width / 2.0 - from.x - from.width / 2.0) * position;
+    let y = from.y
+        + from.height / 2.0
+        + (to.y + to.height / 2.0 - from.y - from.height / 2.0) * position;
+    Rect::new(x - width / 2.0, y - height / 2.0, width, height)
 }
 
+pub fn transition_box_within(from: Rect, to: Rect, progress: f64, bounds: Rect) -> Rect {
+    if bounds.width <= 0.0 || bounds.height <= 0.0 {
+        return Rect::new(bounds.x, bounds.y, 0.0, 0.0);
+    }
+    let fit_within = |mut rect: Rect| {
+        let fit = 1.0_f64
+            .min(bounds.width / rect.width.max(1.0))
+            .min(bounds.height / rect.height.max(1.0));
+        let (x, y) = rect.center();
+        rect.width *= fit;
+        rect.height *= fit;
+        // Comparison-based clamp preserves a NaN value and cannot panic if
+        // rounding (or malformed geometry) pushes an upper bound below its floor.
+        let clamp = |v, lo, hi| {
+            if v < lo {
+                lo
+            } else if hi < v {
+                hi
+            } else {
+                v
+            }
+        };
+        rect.x = clamp(x - rect.width / 2.0, bounds.x, bounds.right() - rect.width);
+        rect.y = clamp(
+            y - rect.height / 2.0,
+            bounds.y,
+            bounds.bottom() - rect.height,
+        );
+        rect
+    };
+    if to.width > from.width || to.height > from.height {
+        let a = fit_within(from);
+        let b = fit_within(to);
+        let p = transition_progress(progress, 1.0);
+        Rect::new(
+            mix(a.x, b.x, p),
+            mix(a.y, b.y, p),
+            mix(a.width, b.width, p),
+            mix(a.height, b.height, p),
+        )
+    } else {
+        fit_within(transition_box(from, to, progress))
+    }
+}
+
+#[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EdgeViewport {
     pub bounds: Rect,
@@ -568,6 +623,10 @@ pub struct EdgeViewport {
     pub right: f64,
     pub top: f64,
     pub bottom: f64,
+    // Passed through unchanged by edge transfers; newly constructed masks reset them.
+    fixed_outer_x: f64,
+    fixed_outer_edge: u8,
+    reveal_decorations: u8,
 }
 
 pub fn edge_viewport(bounds: Rect, left: f64, right: f64, top: f64, bottom: f64) -> EdgeViewport {
@@ -590,6 +649,9 @@ pub fn edge_viewport(bounds: Rect, left: f64, right: f64, top: f64, bottom: f64)
         right,
         top,
         bottom,
+        fixed_outer_x: 0.0,
+        fixed_outer_edge: 0,
+        reveal_decorations: 0,
     }
 }
 
@@ -623,6 +685,7 @@ pub fn edge_opacity(viewport: EdgeViewport, x: f64, y: f64) -> f64 {
         .min(fade(b.bottom() - y, viewport.bottom))
 }
 
+#[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ScrollingFlightFrame {
     pub window: Rect,
@@ -732,6 +795,299 @@ pub fn edge_transfer_frame(
     ScrollingFlightFrame { window, viewport }
 }
 
+// Keep Stage's private bridge here rather than extending the shared FFI module.
+mod bridge {
+    use super::*;
+
+    #[repr(C)]
+    pub struct ColumnFractionPod {
+        native: f64,
+        written: f64,
+        scale: f64,
+        written_before_fill: f64,
+        native_before_fill: f64,
+        has_fill: u8,
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn hymission_rust_stage_visibility_gesture_progress(
+        start: f64,
+        displacement: f64,
+        distance: f64,
+    ) -> f64 {
+        visibility_gesture_progress(start, displacement, distance)
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn hymission_rust_stage_overview_render_owner(phase: u8, prepared: u8) -> u8 {
+        let phase = match phase {
+            0 => OverviewPhase::Inactive,
+            2 => OverviewPhase::Releasing,
+            _ => OverviewPhase::Active,
+        };
+        match overview_render_owner(phase, prepared != 0) {
+            OverviewRenderOwner::Stage => 0,
+            OverviewRenderOwner::Overview => 1,
+            OverviewRenderOwner::PreparedStage => 2,
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn hymission_rust_stage_reserved_work_area(
+        area: Rect,
+        reservation: f64,
+        progress: f64,
+        right: u8,
+    ) -> Rect {
+        reserved_work_area(area, reservation, progress, right != 0)
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn hymission_rust_stage_pushed_column_scale(
+        width: f64,
+        reservation: f64,
+        progress: f64,
+    ) -> f64 {
+        pushed_column_scale(width, reservation, progress)
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn hymission_rust_stage_pushed_column_fraction(native: f64, scale: f64) -> f64 {
+        pushed_column_fraction(native, scale)
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn hymission_rust_stage_native_column_fraction(written: f64, scale: f64) -> f64 {
+        native_column_fraction(written, scale)
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn hymission_rust_stage_foreign_column_native(
+        state: ColumnFractionPod,
+        current: f64,
+    ) -> ColumnFractionPod {
+        let state = foreign_column_native(
+            ColumnFraction {
+                native: state.native,
+                written: state.written,
+                scale: state.scale,
+                fill: (state.has_fill != 0).then_some(Fill {
+                    written_before_fill: state.written_before_fill,
+                    native_before_fill: state.native_before_fill,
+                }),
+            },
+            current,
+        );
+        let fill = state.fill.unwrap_or(Fill {
+            written_before_fill: 0.0,
+            native_before_fill: 0.0,
+        });
+        ColumnFractionPod {
+            native: state.native,
+            written: state.written,
+            scale: state.scale,
+            written_before_fill: fill.written_before_fill,
+            native_before_fill: fill.native_before_fill,
+            has_fill: u8::from(state.fill.is_some()),
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn scrolling_fill_pod_restores_saved_fraction_after_scale_change() {
+        let mut state = hymission_rust_stage_foreign_column_native(
+            ColumnFractionPod {
+                native: 0.5,
+                written: 0.625,
+                scale: 0.8,
+                written_before_fill: 0.0,
+                native_before_fill: 0.0,
+                has_fill: 0,
+            },
+            1.0 - 0.5e-6,
+        );
+        assert_eq!(state.has_fill, 1);
+        assert_eq!(state.native, 1.0);
+        state.written = 1.0;
+        state.scale = 0.6;
+        let state = hymission_rust_stage_foreign_column_native(state, 0.625 + 0.5e-6);
+        assert_eq!(state.native, 0.5);
+        assert_eq!(state.has_fill, 0);
+        assert_eq!(state.written, 1.0);
+        assert_eq!(state.scale, 0.6);
+    }
+
+    #[repr(C)]
+    pub struct SettingsPod {
+        min_width: f64,
+        max_width: f64,
+        padding: f64,
+        card_gap: f64,
+        desktop_gap: f64,
+        padding_top: f64,
+        padding_right: f64,
+        padding_bottom: f64,
+        even_spacing: u8,
+    }
+
+    impl From<SettingsPod> for Settings {
+        fn from(s: SettingsPod) -> Self {
+            Self {
+                min_width: s.min_width,
+                max_width: s.max_width,
+                padding: s.padding,
+                card_gap: s.card_gap,
+                desktop_gap: s.desktop_gap,
+                padding_top: s.padding_top,
+                padding_right: s.padding_right,
+                padding_bottom: s.padding_bottom,
+                even_spacing: s.even_spacing != 0,
+            }
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn hymission_rust_stage_layout(
+        width: f64,
+        height: f64,
+        count: usize,
+        settings: SettingsPod,
+        frozen: u8,
+        frozen_width: f64,
+        output_width: f64,
+    ) -> Geometry {
+        layout(
+            width,
+            height,
+            count,
+            settings.into(),
+            (frozen != 0).then_some(frozen_width),
+            output_width,
+        )
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn hymission_rust_stage_tile_layout(
+        output_width: f64,
+        output_height: f64,
+        tile_width: f64,
+        tile_count: usize,
+        card_count: usize,
+        reference_count: usize,
+        settings: SettingsPod,
+    ) -> Geometry {
+        tile_layout(
+            output_width,
+            output_height,
+            tile_width,
+            tile_count,
+            card_count,
+            reference_count,
+            settings.into(),
+        )
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn hymission_rust_stage_sidebar_area(
+        base: Rect,
+        band_width: f64,
+        right: u8,
+    ) -> Rect {
+        sidebar_area(
+            base,
+            Geometry {
+                band_width,
+                ..Geometry::default()
+            },
+            right != 0,
+        )
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn hymission_rust_stage_desktop_area(
+        base: Rect,
+        reservation: f64,
+        desktop_width: f64,
+        right: u8,
+    ) -> Rect {
+        desktop_area(
+            base,
+            Geometry {
+                reservation,
+                desktop_width,
+                ..Geometry::default()
+            },
+            right != 0,
+        )
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn hymission_rust_stage_native_tile_clip(tile: Rect, desktop: Rect) -> Rect {
+        native_tile_clip(tile, desktop)
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn hymission_rust_stage_overview_transition_progress(
+        start: f64,
+        current: f64,
+        opening: u8,
+    ) -> f64 {
+        overview_transition_progress(start, current, opening != 0)
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn hymission_rust_stage_transition_box(
+        from: Rect,
+        to: Rect,
+        progress: f64,
+    ) -> Rect {
+        transition_box(from, to, progress)
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn hymission_rust_stage_transition_box_within(
+        from: Rect,
+        to: Rect,
+        progress: f64,
+        bounds: Rect,
+    ) -> Rect {
+        transition_box_within(from, to, progress, bounds)
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn hymission_rust_stage_edge_viewport(
+        bounds: Rect,
+        left: f64,
+        right: f64,
+        top: f64,
+        bottom: f64,
+    ) -> EdgeViewport {
+        edge_viewport(bounds, left, right, top, bottom)
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn hymission_rust_stage_scrolling_flight(
+        from: Rect,
+        to: Rect,
+        a: EdgeViewport,
+        b: EdgeViewport,
+        progress: f64,
+    ) -> ScrollingFlightFrame {
+        scrolling_flight_frame(from, to, a, b, progress)
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn hymission_rust_stage_edge_transfer(
+        from: Rect,
+        to: Rect,
+        a: EdgeViewport,
+        b: EdgeViewport,
+        progress: f64,
+    ) -> ScrollingFlightFrame {
+        edge_transfer_frame(from, to, a, b, progress)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -767,6 +1123,23 @@ mod tests {
             assert_eq!(empty.reservation, 0.0);
             assert_eq!(empty.desktop_width, width);
         }
+    }
+
+    #[test]
+    fn frozen_width_even_spacing_does_not_create_scroll_range() {
+        let settings = Settings {
+            min_width: 40.0,
+            even_spacing: true,
+            ..Settings::default()
+        };
+        let g = layout(1200.0, 600.0, 4, settings, Some(40.0), 1200.0);
+        assert_eq!(g.card_width, 40.0);
+        assert!(g.card_gap > settings.card_gap);
+        assert_eq!(g.max_scroll, 0.0);
+        near(
+            g.card_top(3, 0.0) + g.card_height,
+            g.height - g.padding_bottom,
+        );
     }
 
     #[test] // ST-02: uneven tiles share a preview scale and reference stack spacing.
@@ -865,10 +1238,37 @@ mod tests {
         assert_eq!(transition_progress(0.0, 0.0), 1.0);
     }
 
+    #[test]
+    fn bounded_flight_fits_growing_endpoints_and_preserves_tile_height() {
+        let bounds = Rect::new(-100.0, 20.0, 200.0, 100.0);
+        let from = Rect::new(-140.0, 0.0, 50.0, 50.0);
+        let to = Rect::new(0.0, 75.0, 300.0, 150.0);
+        assert_eq!(
+            transition_box_within(from, to, 0.0, bounds),
+            Rect::new(-100.0, 20.0, 50.0, 50.0)
+        );
+        assert_eq!(transition_box_within(from, to, 1.0, bounds), bounds);
+        let mid = transition_box_within(from, to, 0.5, bounds);
+        assert_eq!(mid, Rect::new(-100.0, 20.0, 181.25, 93.75));
+        assert_eq!(
+            native_tile_clip(from, bounds),
+            Rect::new(-100.0, 0.0, 10.0, 50.0)
+        );
+        assert_eq!(
+            native_tile_clip(bounds, Rect::new(200.0, 0.0, 30.0, 20.0)),
+            Rect::new(200.0, 20.0, 0.0, 100.0)
+        );
+    }
+
     #[test] // ST-06/07: native seams remain clipped even without effects; hidden columns stay hidden.
     fn clips_survive_scrolling_handoff() {
         let a = desktop_edge_viewport(Rect::new(0.0, 0.0, 100.0, 100.0), 0.0, false, true);
-        let b = desktop_edge_viewport(Rect::new(120.0, 0.0, 200.0, 100.0), 12.0, false, true);
+        let b = EdgeViewport {
+            fixed_outer_x: 320.0,
+            fixed_outer_edge: 2,
+            reveal_decorations: 1,
+            ..desktop_edge_viewport(Rect::new(120.0, 0.0, 200.0, 100.0), 12.0, false, true)
+        };
         assert_eq!(edge_opacity(a, 100.0, 50.0), 0.0);
         assert_eq!(edge_opacity(a, 99.0, 50.0), 1.0);
         let hidden_a = Rect::new(110.0, 10.0, 20.0, 20.0);
@@ -876,6 +1276,8 @@ mod tests {
         let mid = scrolling_flight_frame(hidden_a, hidden_b, a, b, 0.5);
         assert!(mid.window.x >= mid.viewport.bounds.right());
         assert!(mid.viewport.left > 0.0 && mid.viewport.right > 0.0);
+        assert_eq!(mid.viewport.fixed_outer_edge, 0);
+        assert_eq!(mid.viewport.reveal_decorations, 0);
         assert_eq!(
             edge_transfer_frame(hidden_a, hidden_b, a, b, 0.2).window,
             hidden_a

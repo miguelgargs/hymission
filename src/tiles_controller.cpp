@@ -1533,7 +1533,9 @@ bool TilesController::moveWorkspace(const PHLWORKSPACE& ws,const PHLMONITOR& mon
     if (const auto source=draft.presented(key); source && *source!=*target)
         std::swap(state.tiles[*source].workspace,state.tiles[*target].workspace);
     for (auto& tile:state.tiles) std::erase(tile.history,key);
-    state.tiles[*target].history.insert(state.tiles[*target].history.begin(),key);
+    auto& history=state.tiles[*target].history;
+    history.insert(history.begin(),key);
+    if (history.size() > tiles::maxTileHistory) history.resize(tiles::maxTileHistory);
     if (!draft.restore(state,draft.state().generation)) return false;
     const auto saved=o->ownership;
     o->ownership.claim(key,id);

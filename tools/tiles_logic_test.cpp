@@ -4,6 +4,7 @@
 #include <iostream>
 #include <limits>
 #include <random>
+#include <vector>
 
 using namespace hymission::tiles;
 void check(bool b) { if (!b) { std::cerr << "FAIL: tiles invariant\n"; std::abort(); } }
@@ -35,6 +36,52 @@ int main() {
     check(!m.remove());
     check(*length("50%", 1000) == 500 && *length("+80px", 1000, true) == 80);
     check(!length("nan", 1000) && !length("40garbage", 1000) && !length("1e999", 1000) && !length("-4", 1000));
+    {
+        // Fill through public operations so both backends must accept every activation.
+        Model history({0, 0, 1920, 1080}, 1, 100);
+        const Workspace limit = static_cast<Workspace>(maxTileHistory);
+        const auto initial = history.state();
+        for (Workspace w = 2; w <= limit + 4; ++w) {
+            check(history.activate(w).has_value());
+            const auto& state = history.state();
+            const auto& tile = state.tiles.front();
+            const Workspace count = w - 1 < limit ? w - 1 : limit;
+            check(tile.workspace == w && history.previous() == w - 1);
+            check(tile.history.size() == static_cast<size_t>(count));
+            for (Workspace i = 0; i < count; ++i)
+                check(tile.history[i] == w - 1 - i);
+            check(state.focused == initial.focused && state.nextId == initial.nextId);
+            check(state.generation == initial.generation + static_cast<uint64_t>(w - 1));
+        }
+        // Revisit a retained entry, then leave it: move it to the front, not a duplicate.
+        const Workspace revisited = 5; // becomes the oldest entry after this activation
+        check(history.activate(revisited).has_value());
+        const auto full = history.state();
+        auto expected = full.tiles.front().history;
+        check(expected.size() == maxTileHistory && expected.back() == revisited);
+        check(std::erase(expected, revisited) == 1);
+        expected.insert(expected.begin(), revisited);
+        check(history.activate(limit + 5).has_value());
+        const auto latest = history.state();
+        check(latest.tiles.front().history == expected && history.previous() == revisited);
+        const auto stale = history.restore(full, full.generation);
+        check(!stale && stale.error() == "stale tile transaction" && history.state() == latest);
+        check(history.restore(full, latest.generation).has_value());
+        auto restored = full;
+        restored.generation = latest.generation + 1;
+        check(history.state() == restored);
+        check(history.restore(full, restored.generation).has_value() && history.state() == restored);
+
+        check(history.add(limit + 6).has_value());
+        const auto split = history.state();
+        const auto staleId = history.restore(restored, split.generation);
+        check(!staleId && staleId.error() == "stale tile transaction" && history.state() == split);
+        auto invalid = split;
+        invalid.focused = 0;
+        check(!history.restore(invalid, split.generation) && history.state() == split);
+        check(history.focus(1).has_value() && history.state() == split); // right edge is a no-op
+        check(history.activate(limit + 6).has_value() && history.state() == split);
+    }
     Model divider({0,0,1800,1000},10,100);
     check(divider.add(20).has_value());
     auto initial=divider.state();

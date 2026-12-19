@@ -1,6 +1,9 @@
-{ pkgs, hyprland, plugin, preflightOnly ? false }:
+{ pkgs, hyprland, plugin, variant, preflightOnly ? false, behavior ? false, checkShutdown ? false }:
+assert !(preflightOnly && behavior);
 let
   artifactDir = "/var/tmp/hymission-smoke";
+  modeArg = if preflightOnly then " --preflight" else if behavior then " --behavior" else "";
+  runTimeout = if behavior then 240 else 180;
   pluginSo = if preflightOnly then "/unused/libhymission.so" else "${plugin}/lib/libhymission.so";
   luaConfig = pkgs.writeText "hymission-vm-smoke.lua" ''
     hl.monitor({ output = "", mode = "preferred", position = "auto-right", scale = "1" })
@@ -23,7 +26,8 @@ let
       coreutils jq procps util-linux grim foot dbus findutils gnugrep gawk
       diffutils gnused which hyprland
     ];
-    text = pkgs.lib.removePrefix "#!/usr/bin/env bash\n" (builtins.readFile ./vm-smoke-guest.sh);
+    text = (builtins.readFile ./vm-smoke-guest.sh)
+      + pkgs.lib.optionalString behavior ("\n" + builtins.readFile ./vm-behavior-lifecycle.sh);
   };
 
   runner = pkgs.writeShellApplication {
@@ -41,17 +45,19 @@ let
       unset XCURSOR_PATH
       XDG_RUNTIME_DIR=$(mktemp -d /tmp/hymission-runtime.XXXXXXXX)
       export XDG_RUNTIME_DIR LIBSEAT_BACKEND=seatd XDG_DATA_DIRS=/run/current-system/sw/share
+      export HYMISSION_VM_CHECK_SHUTDOWN=${if checkShutdown then "1" else "0"}
       trap 'rm -rf -- "$XDG_RUNTIME_DIR"' EXIT
 
+      printf 'variant=%s\nhyprland=%s\nplugin=%s\n' ${pkgs.lib.escapeShellArg (if preflightOnly then "none" else variant)} ${hyprland} ${pluginSo} >${artifactDir}/build-variant.txt
       cd "$HOME"
-      timeout --kill-after=10s 180s dbus-run-session -- \
+      timeout --kill-after=10s ${toString runTimeout}s dbus-run-session -- \
         ${guest}/bin/hymission-vm-smoke-guest \
-        ${hyprland} ${pluginSo} ${luaConfig} ${artifactDir}${pkgs.lib.optionalString preflightOnly " --preflight"}
+        ${hyprland} ${pluginSo} ${luaConfig} ${artifactDir}${modeArg}
     '';
   };
 in
 pkgs.testers.runNixOSTest {
-  name = if preflightOnly then "hymission-vm-preflight" else "hymission-vm-smoke";
+  name = if checkShutdown then "hymission-vm-shutdown-probe" else if preflightOnly then "hymission-vm-preflight" else if behavior then "hymission-vm-behavior-${variant}" else "hymission-vm-smoke";
 
   nodes.machine = {
     system.stateVersion = "24.11";
@@ -92,7 +98,7 @@ pkgs.testers.runNixOSTest {
         status, _ = machine.execute(
             f"runuser -u hymission -- /run/current-system/sw/bin/hymission-vm-smoke "
             f"> {artifacts}/runner.log 2>&1",
-            timeout=210,
+            timeout=${toString (runTimeout + 30)},
         )
     finally:
         try:

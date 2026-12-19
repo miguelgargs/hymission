@@ -20,14 +20,21 @@
       };
       # Both guests use the very same Hyprland package as the plugin build.
       vmPkgs = pkgsFor "x86_64-linux";
-      mkVmTest = preflightOnly: import ./nix/vm-smoke.nix {
+      mkVmTest = options: import ./nix/vm-smoke.nix ({
         pkgs = vmPkgs;
         inherit (vmPkgs) hyprland;
         plugin = self.packages.x86_64-linux.hymission-rust;
-        inherit preflightOnly;
+        variant = "rust";
+      } // options);
+      vmPreflight = mkVmTest { preflightOnly = true; };
+      vmShutdownProbe = mkVmTest { preflightOnly = true; checkShutdown = true; };
+      vmSmoke = mkVmTest {};
+      vmBehavior = mkVmTest { behavior = true; };
+      vmBehaviorCpp = mkVmTest {
+        behavior = true;
+        variant = "cpp";
+        plugin = self.packages.x86_64-linux.hymission;
       };
-      vmPreflight = mkVmTest true;
-      vmSmoke = mkVmTest false;
       vmApp = pkgs: name: test: description: {
         type = "app";
         meta.description = description;
@@ -95,8 +102,14 @@
         } // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
           hymission-preflight-vm = vmApp pkgs "hymission-preflight-vm" vmPreflight
             "Boot a fresh VM and check that unmodified Hyprland can render";
+          hymission-shutdown-probe-vm = vmApp pkgs "hymission-shutdown-probe-vm" vmShutdownProbe
+            "Probe graceful shutdown of the pinned Hyprland without Hymission";
           hymission-smoke-vm = vmApp pkgs "hymission-smoke-vm" vmSmoke
             "Boot a fresh VM and run the Rust-backed Hymission smoke test";
+          hymission-behavior-vm = vmApp pkgs "hymission-behavior-vm" vmBehavior
+            "Boot a fresh VM and check Overview, Stage, and Tiles with the Rust adapter";
+          hymission-behavior-cpp-vm = vmApp pkgs "hymission-behavior-cpp-vm" vmBehaviorCpp
+            "Run the same behavioral checks in a fresh VM with the C++ reference";
         });
       devShells = eachSystem (system:
         let pkgs = import nixpkgs { inherit system; };
@@ -120,6 +133,8 @@
         } // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
           hymission-preflight = vmPreflight;
           hymission-smoke = vmSmoke;
+          hymission-behavior = vmBehavior;
+          hymission-behavior-cpp = vmBehaviorCpp;
         });
     };
 }
