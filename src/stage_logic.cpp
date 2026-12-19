@@ -1,4 +1,7 @@
 #include "stage_logic.hpp"
+#ifdef HYMISSION_RUST_CORE
+#include "rust_core.hpp"
+#endif
 #include <limits>
 
 #include <algorithm>
@@ -165,10 +168,14 @@ double previewRounding(double configured, double system, double width, double he
 }
 
 double transitionProgress(double elapsed, double duration) {
+#ifdef HYMISSION_RUST_CORE
+    return hymission_rust_stage_transition_progress(elapsed, duration);
+#else
     if (duration <= 0)
         return 1;
     const double t = std::clamp(sane(elapsed / duration, 1), 0.0, 1.0);
     return 1 - std::pow(1 - t, 3);
+#endif
 }
 
 double staggeredProgress(double progress, std::size_t rank, std::size_t count, bool fromBottom) {

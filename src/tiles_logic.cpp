@@ -1,4 +1,7 @@
 #include "tiles_logic.hpp"
+#ifdef HYMISSION_RUST_CORE
+#include "rust_core.hpp"
+#endif
 #include <algorithm>
 #include <charconv>
 #include <cmath>
@@ -225,6 +228,15 @@ bool relativeSelector(const std::string& selector) {
 }
 std::optional<Workspace> relativeTarget(const std::string& selector, Workspace current, const std::vector<Workspace>& ordered,
                                       const std::set<Workspace>& unavailable) {
+#ifdef HYMISSION_RUST_CORE
+    const std::vector<Workspace> blocked(unavailable.begin(), unavailable.end());
+    const auto result = hymission_rust_relative_target(
+        reinterpret_cast<const std::uint8_t*>(selector.data()), selector.size(), current,
+        ordered.data(), ordered.size(), blocked.data(), blocked.size());
+    if (!result.found)
+        return std::nullopt;
+    return result.value;
+#else
     if (!relativeSelector(selector) || ordered.empty()) return {};
     const bool prefixed = selector[0] == 'm' || selector[0] == 'e' || selector[0] == 'r';
     const bool wrap = prefixed && selector[0] != 'r';
@@ -253,6 +265,7 @@ std::optional<Workspace> relativeTarget(const std::string& selector, Workspace c
     for (const auto blocked : unavailable) if (blocked > last && uint64_t(blocked) <= result)
         if (++result > UINT32_MAX) return {};
     return Workspace(result);
+#endif
 }
 std::expected<double, std::string> length(const std::string& s, double total, bool delta) {
     if (s.empty() || !std::isfinite(total) || total <= 0) return std::unexpected("invalid length");

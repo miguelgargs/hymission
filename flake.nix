@@ -33,7 +33,34 @@
               runHook postCheck
             '';
           };
-        in { inherit hymission; default = hymission; });
-      checks = eachSystem (system: { inherit (self.packages.${system}) hymission; });
+          hymission-rust = hymission.overrideAttrs (old: {
+            pname = "hymission-rust";
+            nativeBuildInputs = old.nativeBuildInputs ++ (with pkgs; [ cargo rustc ]);
+            cmakeFlags = old.cmakeFlags ++ [ "-DHYMISSION_USE_RUST_CORE=ON" ];
+            preConfigure = (old.preConfigure or "") + ''
+              export CARGO_HOME="$TMPDIR/hymission-cargo-home"
+            '';
+          });
+        in { inherit hymission hymission-rust; default = hymission; });
+      devShells = eachSystem (system:
+        let pkgs = import nixpkgs { inherit system; };
+        in {
+          default = pkgs.mkShell {
+            inputsFrom = [ self.packages.${system}.hymission ];
+            packages = with pkgs; [ cargo rustc rustfmt clippy ];
+          };
+        });
+      checks = eachSystem (system:
+        let pkgs = import nixpkgs { inherit system; };
+        in {
+          inherit (self.packages.${system}) hymission;
+          rust-core = pkgs.runCommand "hymission-rust-core-test" {
+            nativeBuildInputs = with pkgs; [ cargo rustc ];
+          } ''
+            export CARGO_HOME="$TMPDIR/hymission-cargo-home"
+            cargo test --manifest-path ${self}/rust/Cargo.toml --target-dir "$TMPDIR/target" --locked --offline
+            touch "$out"
+          '';
+        });
     };
 }

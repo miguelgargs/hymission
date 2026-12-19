@@ -1,5 +1,8 @@
 #include "overview_logic.hpp"
 #include "numeric_config.hpp"
+#ifdef HYMISSION_RUST_CORE
+#include "rust_core.hpp"
+#endif
 #include <sstream>
 
 #include <algorithm>
@@ -323,6 +326,12 @@ std::optional<std::size_t> chooseDirectionalNeighbor(const std::vector<Rect>& re
 }
 
 std::optional<std::size_t> chooseCyclicIndex(std::size_t count, std::size_t currentIndex, int step) {
+#ifdef HYMISSION_RUST_CORE
+    const auto index = hymission_rust_cyclic_index(count, currentIndex, step);
+    if (index == std::numeric_limits<std::size_t>::max())
+        return std::nullopt;
+    return index;
+#else
     if (count < 2 || currentIndex >= count || step == 0)
         return std::nullopt;
 
@@ -335,6 +344,7 @@ std::optional<std::size_t> chooseCyclicIndex(std::size_t count, std::size_t curr
         return std::nullopt;
 
     return static_cast<std::size_t>((static_cast<long long>(currentIndex) + normalized) % countSigned);
+#endif
 }
 
 std::vector<std::size_t> computePickOrder(const std::vector<Rect>& rects, const std::vector<std::size_t>& monitorRanks) {

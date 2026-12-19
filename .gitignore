@@ -7,3 +7,5 @@ Testing/
 build-tiles/
 build-tiles-asan/
 .tiles-progress.md
+/rust/target/
+/build-rust/

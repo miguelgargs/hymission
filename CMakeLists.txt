@@ -7,6 +7,11 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 include(CTest)
 include(GNUInstallDirs)
 
+option(HYMISSION_USE_RUST_CORE "Enable the experimental Rust policy adapter" OFF)
+if(HYMISSION_USE_RUST_CORE)
+  include(rust/RustCore.cmake)
+endif()
+
 add_compile_definitions(WLR_USE_UNSTABLE)
 add_compile_options(
   -g
@@ -60,6 +65,9 @@ endif()
 
 target_link_directories(hymission PRIVATE ${HYPR_DEPS_LIBRARY_DIRS} ${LUA_LIBRARY_DIRS} ${GLIB_LIBRARY_DIRS})
 target_link_libraries(hymission PRIVATE ${HYPR_DEPS_LIBRARIES} ${LUA_LIBRARIES} ${GLIB_LIBRARIES})
+if(HYMISSION_USE_RUST_CORE)
+  hymission_enable_rust_core(hymission)
+endif()
 
 add_executable(hymission-search-input src/search_input.cpp)
 target_include_directories(hymission-search-input PRIVATE ${GTK4_INCLUDE_DIRS} ${GTK4_LAYER_SHELL_INCLUDE_DIRS})
@@ -246,6 +254,16 @@ ${CMAKE_CXX_FLAGS}
   target_link_libraries(hymission-overview-logic-test PRIVATE ${HYPR_DEPS_LIBRARIES} ${GLIB_LIBRARIES})
   add_test(NAME hymission-overview-logic-test COMMAND hymission-overview-logic-test)
   set_tests_properties(hymission-overview-logic-test PROPERTIES TIMEOUT 10)
+
+  if(HYMISSION_USE_RUST_CORE)
+    hymission_enable_rust_core(hymission-tiles-logic-test)
+    hymission_enable_rust_core(hymission-stage-logic-test)
+    hymission_enable_rust_core(hymission-overview-logic-test)
+    add_test(NAME hymission-rust-core-test COMMAND "${CMAKE_COMMAND}" -E env "RUSTC=${HYMISSION_RUSTC}"
+      "${HYMISSION_CARGO}" test --locked --offline --target "${hymission_rust_triple}"
+      --manifest-path "${CMAKE_CURRENT_SOURCE_DIR}/rust/Cargo.toml"
+      --target-dir "${hymission_rust_target}")
+  endif()
 endif()
 
 install(TARGETS hymission LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
